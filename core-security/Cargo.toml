@@ -1,0 +1,12 @@
+[package]
+name = "core-security"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[dependencies]
+getrandom = "0.4.4"
+zeroize = { version = "1.9.2", default-features = false }
+
+[lints]
+workspace = true

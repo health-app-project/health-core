@@ -1,6 +1,6 @@
 # health-core
 
-Rust core for a personal health app. The library exposes `core_version()` to Kotlin through UniFFI.
+Rust core for a personal health app. The library exposes `core_version()` and `generate_database_key()` to Kotlin through UniFFI.
 
 ## Build for Android
 

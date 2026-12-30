@@ -42,7 +42,16 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 name = "core-ffi"
 version = "0.1.0"
 dependencies = [
+ "core-security",
  "uniffi",
+]
+
+[[package]]
+name = "core-security"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "zeroize",
 ]
 
 [[package]]
@@ -400,3 +409,9 @@ name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
