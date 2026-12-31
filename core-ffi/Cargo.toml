@@ -8,8 +8,10 @@ license = "AGPL-3.0-only"
 crate-type = ["cdylib"]
 
 [dependencies]
+core-data = { path = "../core-data" }
 core-security = { path = "../core-security" }
 uniffi = { version = "=0.31.2", default-features = false }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
 [lints]
 workspace = true

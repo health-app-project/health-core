@@ -1,6 +1,8 @@
 use core_security::DatabaseKey;
 use std::fmt;
 
+mod database;
+
 uniffi::setup_scaffolding!();
 
 /// Returns the version of the core library.
