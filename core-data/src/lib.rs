@@ -1,15 +1,19 @@
 use std::fmt;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Mutex;
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use zeroize::Zeroizing;
 
+mod imports;
+
+pub use imports::{DailyMetric, DailyValue, ImportKind, ImportedMeasurement};
+
 const KEY_LENGTH: usize = 32;
-const SCHEMA_VERSION: i32 = 1;
-const SELECT_WEIGHTS: &str = "SELECT id, measured_at_utc_ms, grams FROM weight_measurements
+const SCHEMA_VERSION: i32 = 2;
+const SELECT_WEIGHTS: &str =
+    "SELECT id, measured_at_utc_ms, grams, health_connect_id, zone_offset_seconds
+    FROM weight_measurements
     WHERE measured_at_utc_ms >= ?1 AND measured_at_utc_ms < ?2
     ORDER BY measured_at_utc_ms, id";
 
@@ -38,6 +42,8 @@ pub struct WeightMeasurement {
     pub id: i64,
     pub measured_at_utc_ms: i64,
     pub grams: u32,
+    pub health_connect_id: Option<String>,
+    pub zone_offset_seconds: Option<i32>,
 }
 
 pub struct Database {
@@ -45,21 +51,12 @@ pub struct Database {
 }
 
 impl Database {
-    /// Opens an encrypted database and initializes the schema if the file is absent or empty.
+    /// Opens an encrypted database and initializes the schema if recovery leaves it uninitialized.
     ///
     /// # Errors
     /// Returns an error if the database cannot be opened, authenticated, or understood.
     pub fn open(path: &Path, key: &[u8; KEY_LENGTH]) -> Result<Self, DatabaseError> {
-        let can_initialize = match fs::metadata(path) {
-            Ok(metadata) if metadata.is_file() => metadata.len() == 0,
-            Err(error) if error.kind() == ErrorKind::NotFound => true,
-            _ => return Err(DatabaseError::StorageUnavailable),
-        };
-
-        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
-        if can_initialize {
-            flags |= OpenFlags::SQLITE_OPEN_CREATE;
-        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
         let mut connection = Connection::open_with_flags(path, flags)
             .map_err(|_| DatabaseError::StorageUnavailable)?;
         key_connection(&connection, key).map_err(|_| DatabaseError::Unreadable)?;
@@ -70,22 +67,27 @@ impl Database {
             return Err(DatabaseError::Unreadable);
         }
 
-        let behavior = if can_initialize {
-            TransactionBehavior::Immediate
-        } else {
-            TransactionBehavior::Deferred
-        };
         let transaction = connection
-            .transaction_with_behavior(behavior)
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| DatabaseError::Unreadable)?;
         let version: i32 = transaction
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|_| DatabaseError::Unreadable)?;
         match version {
-            0 if can_initialize => initialize_schema(&transaction)?,
+            0 => {
+                initialize_schema(&transaction)?;
+                migrate_to_version_two(&transaction)?;
+            }
+            1 => {
+                verify_database(&transaction)?;
+                migrate_to_version_two(&transaction)?;
+            }
             SCHEMA_VERSION => verify_database(&transaction)?,
             _ => return Err(DatabaseError::UnsupportedSchema),
         }
+        transaction
+            .prepare(SELECT_WEIGHTS)
+            .map_err(|_| DatabaseError::Unreadable)?;
         transaction
             .commit()
             .map_err(|_| DatabaseError::OperationFailed)?;
@@ -135,6 +137,8 @@ impl Database {
                     id: row.get(0)?,
                     measured_at_utc_ms: row.get(1)?,
                     grams: row.get(2)?,
+                    health_connect_id: row.get(3)?,
+                    zone_offset_seconds: row.get(4)?,
                 })
             })
             .map_err(|_| DatabaseError::OperationFailed)?;
@@ -179,6 +183,29 @@ fn initialize_schema(connection: &Connection) -> Result<(), DatabaseError> {
             CREATE INDEX weight_measurements_by_time ON weight_measurements (measured_at_utc_ms);",
         )
         .map_err(|_| DatabaseError::OperationFailed)?;
+    Ok(())
+}
+
+fn migrate_to_version_two(connection: &Connection) -> Result<(), DatabaseError> {
+    connection.execute_batch(
+        "ALTER TABLE weight_measurements ADD COLUMN health_connect_id TEXT;
+         ALTER TABLE weight_measurements ADD COLUMN zone_offset_seconds INTEGER;
+         CREATE UNIQUE INDEX weight_measurements_by_source ON weight_measurements (health_connect_id);
+         CREATE TABLE height_measurements (
+            health_connect_id TEXT PRIMARY KEY NOT NULL,
+            measured_at_utc_ms INTEGER NOT NULL,
+            zone_offset_seconds INTEGER,
+            meters REAL NOT NULL CHECK (meters > 0)
+         ) STRICT;
+         CREATE INDEX height_measurements_by_time ON height_measurements (measured_at_utc_ms);
+         CREATE TABLE daily_health_values (
+            day INTEGER NOT NULL,
+            metric INTEGER NOT NULL,
+            value REAL NOT NULL CHECK (value >= 0),
+            PRIMARY KEY (metric, day)
+         ) STRICT;
+         CREATE TABLE health_imports (kind INTEGER PRIMARY KEY, imported_at_utc_ms INTEGER NOT NULL) STRICT;",
+    ).map_err(|_| DatabaseError::OperationFailed)?;
     connection
         .pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|_| DatabaseError::OperationFailed)
@@ -197,9 +224,6 @@ fn verify_database(connection: &Connection) -> Result<(), DatabaseError> {
     if integrity != "ok" {
         return Err(DatabaseError::Unreadable);
     }
-    connection
-        .prepare(SELECT_WEIGHTS)
-        .map_err(|_| DatabaseError::Unreadable)?;
     Ok(())
 }
 

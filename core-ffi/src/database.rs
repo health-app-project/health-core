@@ -1,4 +1,7 @@
-use core_data::{Database, DatabaseError};
+use core_data::{
+    DailyMetric, DailyValue, Database, DatabaseError, ImportKind, ImportedMeasurement,
+    WeightMeasurement,
+};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -39,11 +42,49 @@ impl From<DatabaseError> for HealthDatabaseError {
     }
 }
 
-#[derive(uniffi::Record)]
-pub struct WeightMeasurement {
-    pub id: i64,
-    pub measured_at_utc_ms: i64,
-    pub grams: u32,
+#[uniffi::remote(Record)]
+struct WeightMeasurement {
+    id: i64,
+    measured_at_utc_ms: i64,
+    grams: u32,
+    health_connect_id: Option<String>,
+    zone_offset_seconds: Option<i32>,
+}
+
+#[uniffi::remote(Enum)]
+enum ImportKind {
+    Steps,
+    ActiveCalories,
+    Distance,
+    HeartRate,
+    Weight,
+    Height,
+}
+
+#[uniffi::remote(Enum)]
+enum DailyMetric {
+    Steps,
+    ActiveCalories,
+    NonCyclingDistance,
+    CyclingDistance,
+    HeartRateMin,
+    HeartRateAverage,
+    HeartRateMax,
+}
+
+#[uniffi::remote(Record)]
+struct DailyValue {
+    day: i64,
+    metric: DailyMetric,
+    value: f64,
+}
+
+#[uniffi::remote(Record)]
+struct ImportedMeasurement {
+    health_connect_id: String,
+    measured_at_utc_ms: i64,
+    zone_offset_seconds: Option<i32>,
+    value: f64,
 }
 
 #[derive(uniffi::Object)]
@@ -77,15 +118,63 @@ impl HealthDatabase {
         start_utc_ms: i64,
         end_utc_ms: i64,
     ) -> Result<Vec<WeightMeasurement>, HealthDatabaseError> {
+        Ok(self.0.read_weights(start_utc_ms, end_utc_ms)?)
+    }
+
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "UniFFI lifts foreign lists into owned vectors"
+    )]
+    pub fn replace_daily(
+        &self,
+        kind: ImportKind,
+        start_day: i64,
+        end_day: i64,
+        values: Vec<DailyValue>,
+        imported_at: i64,
+    ) -> Result<(), HealthDatabaseError> {
         Ok(self
             .0
-            .read_weights(start_utc_ms, end_utc_ms)?
-            .into_iter()
-            .map(|measurement| WeightMeasurement {
-                id: measurement.id,
-                measured_at_utc_ms: measurement.measured_at_utc_ms,
-                grams: measurement.grams,
-            })
-            .collect())
+            .replace_daily(kind, start_day, end_day, &values, imported_at)?)
+    }
+
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "UniFFI lifts foreign lists into owned vectors"
+    )]
+    pub fn replace_measurements(
+        &self,
+        kind: ImportKind,
+        start_ms: i64,
+        end_ms: i64,
+        values: Vec<ImportedMeasurement>,
+        imported_at: i64,
+    ) -> Result<(), HealthDatabaseError> {
+        Ok(self
+            .0
+            .replace_measurements(kind, start_ms, end_ms, &values, imported_at)?)
+    }
+
+    pub fn read_daily(
+        &self,
+        start_day: i64,
+        end_day: i64,
+    ) -> Result<Vec<DailyValue>, HealthDatabaseError> {
+        Ok(self.0.read_daily(start_day, end_day)?)
+    }
+
+    pub fn read_heights(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<Vec<ImportedMeasurement>, HealthDatabaseError> {
+        Ok(self.0.read_heights(start_ms, end_ms)?)
+    }
+
+    pub fn last_import(
+        &self,
+        kind: Option<ImportKind>,
+    ) -> Result<Option<i64>, HealthDatabaseError> {
+        Ok(self.0.last_import(kind)?)
     }
 }

@@ -1,10 +1,46 @@
-use super::{Database, DatabaseError, KEY_LENGTH};
+use super::{
+    DailyMetric, DailyValue, Database, DatabaseError, ImportKind, ImportedMeasurement, KEY_LENGTH,
+};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const KEY: [u8; KEY_LENGTH] = [41; KEY_LENGTH];
+
+#[test]
+fn recovers_an_interrupted_schema_write() -> Result<(), Box<dyn std::error::Error>> {
+    const CHILD_PATH: &str = "HEALTH_TEST_INTERRUPTED_DB";
+    const INTERRUPTED: i32 = 86;
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        let connection = rusqlite::Connection::open(path)?;
+        super::key_connection(&connection, &KEY)?;
+        connection.execute_batch(
+            "PRAGMA synchronous = FULL; PRAGMA cache_size = 1; BEGIN IMMEDIATE;
+             CREATE TABLE interrupted (payload BLOB);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<32)
+             INSERT INTO interrupted SELECT zeroblob(8192) FROM n;",
+        )?;
+        std::process::exit(INTERRUPTED);
+    }
+
+    let directory = TestDirectory::new()?;
+    let path = directory.database_path();
+    let child = Command::new(std::env::current_exe()?)
+        .args(["--exact", "tests::recovers_an_interrupted_schema_write"])
+        .env(CHILD_PATH, &path)
+        .output()?;
+    assert_eq!(child.status.code(), Some(INTERRUPTED));
+    assert!(fs::metadata(&path)?.len() > 0);
+    let journal = directory.0.join("health.db-journal");
+    assert!(fs::read(&journal)?.starts_with(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]));
+
+    let database = Database::open(&path, &KEY)?;
+    assert!(database.read_weights(0, 100)?.is_empty());
+    assert!(!journal.exists());
+    Ok(())
+}
 
 struct TestDirectory(PathBuf);
 
@@ -102,7 +138,7 @@ fn rejects_an_unknown_schema_without_modifying_the_file() -> Result<(), Box<dyn 
     drop(Database::open(&path, &KEY)?);
     let connection = rusqlite::Connection::open(&path)?;
     super::key_connection(&connection, &KEY)?;
-    connection.pragma_update(None, "user_version", 2)?;
+    connection.pragma_update(None, "user_version", 99)?;
     drop(connection);
     let original = fs::read(&path)?;
 
@@ -111,6 +147,123 @@ fn rejects_an_unknown_schema_without_modifying_the_file() -> Result<(), Box<dyn 
         Err(DatabaseError::UnsupportedSchema)
     ));
     assert!(original == fs::read(path)?);
+    Ok(())
+}
+
+#[test]
+fn migrates_version_one_without_changing_manual_weights() -> Result<(), Box<dyn std::error::Error>>
+{
+    let directory = TestDirectory::new()?;
+    let path = directory.database_path();
+    let connection = rusqlite::Connection::open(&path)?;
+    super::key_connection(&connection, &KEY)?;
+    super::initialize_schema(&connection)?;
+    connection.pragma_update(None, "user_version", 1)?;
+    connection.execute("INSERT INTO weight_measurements VALUES (19, 10, 72505)", [])?;
+    drop(connection);
+
+    let database = Database::open(&path, &KEY)?;
+    let values = database.read_weights(0, 100)?;
+    assert_eq!(values.len(), 1);
+    let value = &values[0];
+    assert!(value.id == 19 && value.grams == 72_505 && value.health_connect_id.is_none());
+    assert!(database.read_daily(0, 100)?.is_empty());
+    Ok(())
+}
+
+fn measurement(id: &str, time: i64, value: f64) -> ImportedMeasurement {
+    ImportedMeasurement {
+        health_connect_id: id.into(),
+        measured_at_utc_ms: time,
+        zone_offset_seconds: Some(3600),
+        value,
+    }
+}
+
+#[test]
+fn reconciles_weights_without_duplicates_or_changes_outside_the_window()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::new()?;
+    let database = Database::open(&directory.database_path(), &KEY)?;
+    let manual = database.add_weight(20, 72_500)?;
+    let initial = [
+        measurement("keep", 20, 72_000.0),
+        measurement("remove", 30, 73_000.0),
+        measurement("outside", 140, 74_000.0),
+    ];
+    database.replace_measurements(ImportKind::Weight, 0, 200, &initial, 100)?;
+    let before = database.read_weights(0, 200)?;
+    database.replace_measurements(ImportKind::Weight, 0, 200, &initial, 100)?;
+    let after = database.read_weights(0, 200)?;
+    assert_eq!(
+        before.iter().map(|row| row.id).collect::<Vec<_>>(),
+        after.iter().map(|row| row.id).collect::<Vec<_>>()
+    );
+    let new = [
+        measurement("keep", 25, 72_100.0),
+        measurement("outside", 80, 72_200.0),
+    ];
+    database.replace_measurements(ImportKind::Weight, 0, 100, &new, 101)?;
+    database.replace_measurements(ImportKind::Weight, 0, 100, &[], 102)?;
+    let values = database.read_weights(0, 200)?;
+    assert_eq!(values.len(), 3);
+    assert!(
+        values
+            .iter()
+            .any(|row| row.id == manual && row.grams == 72_500)
+    );
+    assert!(
+        values
+            .iter()
+            .any(|row| row.measured_at_utc_ms == 25 && row.zone_offset_seconds == Some(3600))
+    );
+    assert!(
+        values
+            .iter()
+            .any(|row| row.measured_at_utc_ms == 140 && row.grams == 74_000)
+    );
+    Ok(())
+}
+
+#[test]
+fn replaces_heights_and_preserves_a_type_after_an_empty_read()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::new()?;
+    let database = Database::open(&directory.database_path(), &KEY)?;
+    let values = [
+        measurement("first", 10, 1.80),
+        measurement("second", 20, 1.81),
+    ];
+    database.replace_measurements(ImportKind::Height, 0, 100, &values, 100)?;
+    database.replace_measurements(ImportKind::Height, 0, 100, &values[..1], 101)?;
+    database.replace_measurements(ImportKind::Height, 0, 100, &[], 102)?;
+    let rows = database.read_heights(0, 100)?;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].health_connect_id == "first" && (rows[0].value - 1.80).abs() < f64::EPSILON);
+    assert_eq!(database.last_import(Some(ImportKind::Height))?, Some(102));
+    Ok(())
+}
+
+#[test]
+fn rolls_back_failed_daily_batches_and_replaces_absent_values()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::new()?;
+    let database = Database::open(&directory.database_path(), &KEY)?;
+    let value = || DailyValue {
+        day: 2,
+        metric: DailyMetric::NonCyclingDistance,
+        value: 500.0,
+    };
+    database.replace_daily(ImportKind::Distance, 1, 3, &[value()], 100)?;
+    database.replace_daily(ImportKind::Distance, 1, 3, &[value()], 100)?;
+    let invalid = database.replace_daily(ImportKind::Distance, 1, 3, &[value(), value()], 200);
+    assert!(matches!(invalid, Err(DatabaseError::OperationFailed)));
+    assert_eq!(database.last_import(None)?, Some(100));
+    let rows = database.read_daily(1, 3)?;
+    assert_eq!(rows.len(), 1);
+    assert!((rows[0].value - 500.0).abs() < f64::EPSILON);
+    database.replace_daily(ImportKind::Distance, 2, 3, &[], 300)?;
+    assert!(database.read_daily(1, 3)?.is_empty());
     Ok(())
 }
 
