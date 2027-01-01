@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::sync::MutexGuard;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -175,21 +174,18 @@ impl Database {
         start_day: i64,
         end_day: i64,
     ) -> Result<Vec<DailyValue>, DatabaseError> {
-        let connection = self.lock_for_import()?;
+        let connection = self.lock_connection()?;
         let mut query = connection.prepare(
             "SELECT day, metric, value FROM daily_health_values WHERE day >= ?1 AND day < ?2 ORDER BY day, metric",
-        ).map_err(operation_failed)?;
-        let rows = query
-            .query_map(params![start_day, end_day], |row| {
-                Ok(DailyValue {
-                    day: row.get(0)?,
-                    metric: DailyMetric::from_sql(row.get(1)?)?,
-                    value: row.get(2)?,
-                })
+        )?;
+        let rows = query.query_map(params![start_day, end_day], |row| {
+            Ok(DailyValue {
+                day: row.get(0)?,
+                metric: DailyMetric::from_sql(row.get(1)?)?,
+                value: row.get(2)?,
             })
-            .map_err(operation_failed)?;
-        rows.collect::<rusqlite::Result<_>>()
-            .map_err(operation_failed)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Reads imported heights in the given UTC window, with an exclusive end.
@@ -201,26 +197,21 @@ impl Database {
         start_ms: i64,
         end_ms: i64,
     ) -> Result<Vec<ImportedMeasurement>, DatabaseError> {
-        let connection = self.lock_for_import()?;
-        let mut query = connection
-            .prepare(
-                "SELECT health_connect_id, measured_at_utc_ms, zone_offset_seconds, meters
+        let connection = self.lock_connection()?;
+        let mut query = connection.prepare(
+            "SELECT health_connect_id, measured_at_utc_ms, zone_offset_seconds, meters
              FROM height_measurements WHERE measured_at_utc_ms >= ?1 AND measured_at_utc_ms < ?2
              ORDER BY measured_at_utc_ms, health_connect_id",
-            )
-            .map_err(operation_failed)?;
-        let rows = query
-            .query_map(params![start_ms, end_ms], |row| {
-                Ok(ImportedMeasurement {
-                    health_connect_id: row.get(0)?,
-                    measured_at_utc_ms: row.get(1)?,
-                    zone_offset_seconds: row.get(2)?,
-                    value: row.get(3)?,
-                })
+        )?;
+        let rows = query.query_map(params![start_ms, end_ms], |row| {
+            Ok(ImportedMeasurement {
+                health_connect_id: row.get(0)?,
+                measured_at_utc_ms: row.get(1)?,
+                zone_offset_seconds: row.get(2)?,
+                value: row.get(3)?,
             })
-            .map_err(operation_failed)?;
-        rows.collect::<rusqlite::Result<_>>()
-            .map_err(operation_failed)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Reads the latest successful import time for one type, or across all types.
@@ -228,13 +219,11 @@ impl Database {
     /// # Errors
     /// Returns an error if the import time cannot be read.
     pub fn last_import(&self, kind: Option<ImportKind>) -> Result<Option<i64>, DatabaseError> {
-        self.lock_for_import()?
-            .query_row(
-                "SELECT MAX(imported_at_utc_ms) FROM health_imports WHERE ?1 IS NULL OR kind = ?1",
-                [kind.map(|kind| kind as i64)],
-                |row| row.get(0),
-            )
-            .map_err(operation_failed)
+        Ok(self.lock_connection()?.query_row(
+            "SELECT MAX(imported_at_utc_ms) FROM health_imports WHERE ?1 IS NULL OR kind = ?1",
+            [kind.map(|kind| kind as i64)],
+            |row| row.get(0),
+        )?)
     }
 
     /// Checks whether a successful import has covered the full history for this type.
@@ -242,15 +231,15 @@ impl Database {
     /// # Errors
     /// Returns an error if the import state cannot be read.
     pub fn has_imported_history(&self, kind: ImportKind) -> Result<bool, DatabaseError> {
-        self.lock_for_import()?
+        Ok(self
+            .lock_connection()?
             .query_row(
                 "SELECT full_history FROM health_imports WHERE kind = ?1",
                 [kind as i64],
                 |row| row.get(0),
             )
-            .optional()
-            .map(|value| value.unwrap_or(false))
-            .map_err(operation_failed)
+            .optional()?
+            .unwrap_or(false))
     }
 
     fn import(
@@ -260,11 +249,9 @@ impl Database {
         full_history: bool,
         write_values: impl FnOnce(&Connection) -> rusqlite::Result<()>,
     ) -> Result<(), DatabaseError> {
-        let mut connection = self.lock_for_import()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(operation_failed)?;
-        write_values(&transaction).map_err(operation_failed)?;
+        let mut connection = self.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        write_values(&transaction)?;
         transaction
             .execute(
                 "INSERT INTO health_imports (kind, imported_at_utc_ms, full_history) VALUES (?1, ?2, ?3)
@@ -272,20 +259,10 @@ impl Database {
                  imported_at_utc_ms = MAX(imported_at_utc_ms, excluded.imported_at_utc_ms),
                  full_history = MAX(full_history, excluded.full_history)",
                 params![kind as i64, imported_at, full_history],
-            )
-            .map_err(operation_failed)?;
-        transaction.commit().map_err(operation_failed)
+            )?;
+        transaction.commit()?;
+        Ok(())
     }
-
-    pub(super) fn lock_for_import(&self) -> Result<MutexGuard<'_, Connection>, DatabaseError> {
-        self.connection
-            .lock()
-            .map_err(|_| DatabaseError::OperationFailed)
-    }
-}
-
-fn operation_failed(_: rusqlite::Error) -> DatabaseError {
-    DatabaseError::OperationFailed
 }
 
 struct MeasurementStatements {

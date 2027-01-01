@@ -1,6 +1,6 @@
 use std::fmt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use zeroize::Zeroizing;
@@ -47,6 +47,12 @@ impl fmt::Display for DatabaseError {
 }
 
 impl std::error::Error for DatabaseError {}
+
+impl From<rusqlite::Error> for DatabaseError {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::OperationFailed
+    }
+}
 
 pub struct WeightMeasurement {
     pub id: i64,
@@ -104,9 +110,7 @@ impl Database {
         transaction
             .prepare(SELECT_WEIGHTS)
             .map_err(|_| DatabaseError::Unreadable)?;
-        transaction
-            .commit()
-            .map_err(|_| DatabaseError::OperationFailed)?;
+        transaction.commit()?;
 
         Ok(Self {
             connection: Mutex::new(connection),
@@ -118,16 +122,11 @@ impl Database {
     /// # Errors
     /// Returns an error if the weight cannot be stored, including when it is zero.
     pub fn add_weight(&self, measured_at_utc_ms: i64, grams: u32) -> Result<i64, DatabaseError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| DatabaseError::OperationFailed)?;
-        connection
-            .execute(
-                "INSERT INTO weight_measurements (measured_at_utc_ms, grams) VALUES (?1, ?2)",
-                params![measured_at_utc_ms, grams],
-            )
-            .map_err(|_| DatabaseError::OperationFailed)?;
+        let connection = self.lock_connection()?;
+        connection.execute(
+            "INSERT INTO weight_measurements (measured_at_utc_ms, grams) VALUES (?1, ?2)",
+            params![measured_at_utc_ms, grams],
+        )?;
         Ok(connection.last_insert_rowid())
     }
 
@@ -140,18 +139,10 @@ impl Database {
         start_utc_ms: i64,
         end_utc_ms: i64,
     ) -> Result<Vec<WeightMeasurement>, DatabaseError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| DatabaseError::OperationFailed)?;
-        let mut statement = connection
-            .prepare(SELECT_WEIGHTS)
-            .map_err(|_| DatabaseError::OperationFailed)?;
-        let rows = statement
-            .query_map(params![start_utc_ms, end_utc_ms], weight_from_row)
-            .map_err(|_| DatabaseError::OperationFailed)?;
-        rows.collect::<rusqlite::Result<_>>()
-            .map_err(|_| DatabaseError::OperationFailed)
+        let connection = self.lock_connection()?;
+        let mut statement = connection.prepare(SELECT_WEIGHTS)?;
+        let rows = statement.query_map(params![start_utc_ms, end_utc_ms], weight_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Reads the newest weight, including manual measurements.
@@ -159,15 +150,15 @@ impl Database {
     /// # Errors
     /// Returns an error if the measurement cannot be read.
     pub fn latest_weight(&self) -> Result<Option<WeightMeasurement>, DatabaseError> {
-        self.lock_for_import()?
+        Ok(self
+            .lock_connection()?
             .query_row(
                 "SELECT id, measured_at_utc_ms, grams, health_connect_id, zone_offset_seconds
                  FROM weight_measurements ORDER BY measured_at_utc_ms DESC, id DESC LIMIT 1",
                 [],
                 weight_from_row,
             )
-            .optional()
-            .map_err(|_| DatabaseError::OperationFailed)
+            .optional()?)
     }
 
     /// Checks whether there are any stored health values.
@@ -175,14 +166,18 @@ impl Database {
     /// # Errors
     /// Returns an error if the tables cannot be read.
     pub fn has_health_data(&self) -> Result<bool, DatabaseError> {
-        self.lock_for_import()?
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM daily_health_values)
+        Ok(self.lock_connection()?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM daily_health_values)
                      OR EXISTS (SELECT 1 FROM weight_measurements)
                      OR EXISTS (SELECT 1 FROM height_measurements)",
-                [],
-                |row| row.get(0),
-            )
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn lock_connection(&self) -> Result<MutexGuard<'_, Connection>, DatabaseError> {
+        self.connection
+            .lock()
             .map_err(|_| DatabaseError::OperationFailed)
     }
 }
@@ -213,16 +208,14 @@ fn initialize_schema(connection: &Connection) -> Result<(), DatabaseError> {
     if has_schema {
         return Err(DatabaseError::UnsupportedSchema);
     }
-    connection
-        .execute_batch(
-            "CREATE TABLE weight_measurements (
+    connection.execute_batch(
+        "CREATE TABLE weight_measurements (
                 id INTEGER PRIMARY KEY,
                 measured_at_utc_ms INTEGER NOT NULL,
                 grams INTEGER NOT NULL CHECK (grams > 0)
             ) STRICT;
             CREATE INDEX weight_measurements_by_time ON weight_measurements (measured_at_utc_ms);",
-        )
-        .map_err(|_| DatabaseError::OperationFailed)?;
+    )?;
     Ok(())
 }
 
@@ -245,19 +238,17 @@ fn migrate_to_version_two(connection: &Connection) -> Result<(), DatabaseError> 
             PRIMARY KEY (metric, day)
          ) STRICT;
          CREATE TABLE health_imports (kind INTEGER PRIMARY KEY, imported_at_utc_ms INTEGER NOT NULL) STRICT;",
-    ).map_err(|_| DatabaseError::OperationFailed)
+    )?;
+    Ok(())
 }
 
 fn migrate_to_version_three(connection: &Connection) -> Result<(), DatabaseError> {
-    connection
-        .execute_batch(
-            "ALTER TABLE health_imports ADD COLUMN full_history INTEGER NOT NULL DEFAULT 0
+    connection.execute_batch(
+        "ALTER TABLE health_imports ADD COLUMN full_history INTEGER NOT NULL DEFAULT 0
              CHECK (full_history IN (0, 1));",
-        )
-        .map_err(|_| DatabaseError::OperationFailed)?;
-    connection
-        .pragma_update(None, "user_version", SCHEMA_VERSION)
-        .map_err(|_| DatabaseError::OperationFailed)
+    )?;
+    connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
 }
 
 fn verify_database(connection: &Connection) -> Result<(), DatabaseError> {
