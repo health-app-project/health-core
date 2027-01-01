@@ -93,20 +93,31 @@ impl Database {
                 return Ok(());
             }
             let mut delete = transaction.prepare(
-                "DELETE FROM daily_health_values WHERE day >= ?1 AND day < ?2 AND metric BETWEEN ?3 AND ?4",
+                "DELETE FROM daily_health_values
+                 WHERE day >= ?1 AND day < ?2 AND metric BETWEEN ?3 AND ?4",
             )?;
             if kind == ImportKind::Distance {
                 for metric in [first, last] {
                     if values.iter().any(|value| value.metric == metric) {
-                        delete.execute(params![start_day, end_day, metric as i64, metric as i64])?;
+                        delete.execute(params![
+                            start_day,
+                            end_day,
+                            metric as i64,
+                            metric as i64
+                        ])?;
                     }
                 }
             } else {
                 delete.execute(params![start_day, end_day, metrics.start(), metrics.end()])?;
             }
-            let mut insert = transaction.prepare("INSERT INTO daily_health_values (day, metric, value) VALUES (?1, ?2, ?3)")?;
+            let mut insert = transaction.prepare(
+                "INSERT INTO daily_health_values (day, metric, value) VALUES (?1, ?2, ?3)",
+            )?;
             for value in values {
-                if !days.contains(&value.day) || !metrics.contains(&(value.metric as i64)) || !value.value.is_finite() {
+                if !days.contains(&value.day)
+                    || !metrics.contains(&(value.metric as i64))
+                    || !value.value.is_finite()
+                {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
                 insert.execute(params![value.day, value.metric as i64, value.value])?;
@@ -115,7 +126,7 @@ impl Database {
         })
     }
 
-    /// Reconciles height or weight samples in the given UTC window. Weight values use grams, height values use meters.
+    /// Reconciles samples in the given UTC window. Weight uses grams and height uses meters.
     ///
     /// # Errors
     /// Returns an error if a sample is invalid or the batch cannot be committed.
@@ -128,14 +139,26 @@ impl Database {
         imported_at: i64,
         full_history: bool,
     ) -> Result<(), DatabaseError> {
-        let statements = MeasurementStatements::for_kind(kind)?;
+        let (table, value_column) = match kind {
+            ImportKind::Weight => ("weight_measurements", "grams"),
+            ImportKind::Height => ("height_measurements", "meters"),
+            _ => return Err(DatabaseError::OperationFailed),
+        };
         self.import(kind, imported_at, full_history, |transaction| {
             if values.is_empty() {
                 return Ok(());
             }
             let window = start_ms..end_ms;
             let mut seen = HashSet::with_capacity(values.len());
-            let mut upsert = transaction.prepare(statements.upsert)?;
+            let mut upsert = transaction.prepare(&format!(
+                "INSERT INTO {table}
+                 (health_connect_id, measured_at_utc_ms, zone_offset_seconds, {value_column})
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(health_connect_id) DO UPDATE SET
+                 measured_at_utc_ms = excluded.measured_at_utc_ms,
+                 zone_offset_seconds = excluded.zone_offset_seconds,
+                 {value_column} = excluded.{value_column}
+                 WHERE measured_at_utc_ms >= ?5 AND measured_at_utc_ms < ?6",
+            ))?;
             for measurement in values {
                 if !window.contains(&measurement.measured_at_utc_ms)
                     || !measurement.value.is_finite()
@@ -153,8 +176,12 @@ impl Database {
                     end_ms
                 ])?;
             }
-            let mut existing = transaction.prepare(statements.existing)?;
-            let mut remove = transaction.prepare(statements.remove)?;
+            let mut existing = transaction.prepare(&format!(
+                "SELECT health_connect_id FROM {table} WHERE health_connect_id IS NOT NULL
+                 AND measured_at_utc_ms >= ?1 AND measured_at_utc_ms < ?2",
+            ))?;
+            let mut remove = transaction
+                .prepare(&format!("DELETE FROM {table} WHERE health_connect_id = ?1"))?;
             let ids =
                 existing.query_map(params![start_ms, end_ms], |row| row.get::<_, String>(0))?;
             let missing = ids.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -176,7 +203,8 @@ impl Database {
     ) -> Result<Vec<DailyValue>, DatabaseError> {
         let connection = self.lock_connection()?;
         let mut query = connection.prepare(
-            "SELECT day, metric, value FROM daily_health_values WHERE day >= ?1 AND day < ?2 ORDER BY day, metric",
+            "SELECT day, metric, value FROM daily_health_values
+             WHERE day >= ?1 AND day < ?2 ORDER BY day, metric",
         )?;
         let rows = query.query_map(params![start_day, end_day], |row| {
             Ok(DailyValue {
@@ -252,46 +280,15 @@ impl Database {
         let mut connection = self.lock_connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         write_values(&transaction)?;
-        transaction
-            .execute(
-                "INSERT INTO health_imports (kind, imported_at_utc_ms, full_history) VALUES (?1, ?2, ?3)
+        transaction.execute(
+            "INSERT INTO health_imports (kind, imported_at_utc_ms, full_history)
+                 VALUES (?1, ?2, ?3)
                  ON CONFLICT(kind) DO UPDATE SET
                  imported_at_utc_ms = MAX(imported_at_utc_ms, excluded.imported_at_utc_ms),
                  full_history = MAX(full_history, excluded.full_history)",
-                params![kind as i64, imported_at, full_history],
-            )?;
+            params![kind as i64, imported_at, full_history],
+        )?;
         transaction.commit()?;
         Ok(())
-    }
-}
-
-struct MeasurementStatements {
-    upsert: &'static str,
-    existing: &'static str,
-    remove: &'static str,
-}
-
-impl MeasurementStatements {
-    fn for_kind(kind: ImportKind) -> Result<Self, DatabaseError> {
-        match kind {
-            ImportKind::Weight => Ok(Self {
-                upsert: "INSERT INTO weight_measurements (health_connect_id, measured_at_utc_ms, zone_offset_seconds, grams)
-                         VALUES (?1, ?2, ?3, ?4) ON CONFLICT(health_connect_id) DO UPDATE SET
-                         measured_at_utc_ms = excluded.measured_at_utc_ms, zone_offset_seconds = excluded.zone_offset_seconds,
-                         grams = excluded.grams WHERE measured_at_utc_ms >= ?5 AND measured_at_utc_ms < ?6",
-                existing: "SELECT health_connect_id FROM weight_measurements WHERE health_connect_id IS NOT NULL
-                           AND measured_at_utc_ms >= ?1 AND measured_at_utc_ms < ?2",
-                remove: "DELETE FROM weight_measurements WHERE health_connect_id = ?1",
-            }),
-            ImportKind::Height => Ok(Self {
-                upsert: "INSERT INTO height_measurements (health_connect_id, measured_at_utc_ms, zone_offset_seconds, meters)
-                         VALUES (?1, ?2, ?3, ?4) ON CONFLICT(health_connect_id) DO UPDATE SET
-                         measured_at_utc_ms = excluded.measured_at_utc_ms, zone_offset_seconds = excluded.zone_offset_seconds,
-                         meters = excluded.meters WHERE measured_at_utc_ms >= ?5 AND measured_at_utc_ms < ?6",
-                existing: "SELECT health_connect_id FROM height_measurements WHERE measured_at_utc_ms >= ?1 AND measured_at_utc_ms < ?2",
-                remove: "DELETE FROM height_measurements WHERE health_connect_id = ?1",
-            }),
-            _ => Err(DatabaseError::OperationFailed),
-        }
     }
 }

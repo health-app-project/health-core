@@ -223,7 +223,8 @@ fn migrate_to_version_two(connection: &Connection) -> Result<(), DatabaseError> 
     connection.execute_batch(
         "ALTER TABLE weight_measurements ADD COLUMN health_connect_id TEXT;
          ALTER TABLE weight_measurements ADD COLUMN zone_offset_seconds INTEGER;
-         CREATE UNIQUE INDEX weight_measurements_by_source ON weight_measurements (health_connect_id);
+         CREATE UNIQUE INDEX weight_measurements_by_source \
+         ON weight_measurements (health_connect_id);
          CREATE TABLE height_measurements (
             health_connect_id TEXT PRIMARY KEY NOT NULL,
             measured_at_utc_ms INTEGER NOT NULL,
@@ -237,7 +238,8 @@ fn migrate_to_version_two(connection: &Connection) -> Result<(), DatabaseError> 
             value REAL NOT NULL CHECK (value >= 0),
             PRIMARY KEY (metric, day)
          ) STRICT;
-         CREATE TABLE health_imports (kind INTEGER PRIMARY KEY, imported_at_utc_ms INTEGER NOT NULL) STRICT;",
+         CREATE TABLE health_imports \
+         (kind INTEGER PRIMARY KEY, imported_at_utc_ms INTEGER NOT NULL) STRICT;",
     )?;
     Ok(())
 }
