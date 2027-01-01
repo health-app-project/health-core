@@ -2,7 +2,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Mutex;
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use zeroize::Zeroizing;
 
 mod imports;
@@ -10,12 +10,22 @@ mod imports;
 pub use imports::{DailyMetric, DailyValue, ImportKind, ImportedMeasurement};
 
 const KEY_LENGTH: usize = 32;
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 const SELECT_WEIGHTS: &str =
     "SELECT id, measured_at_utc_ms, grams, health_connect_id, zone_offset_seconds
     FROM weight_measurements
     WHERE measured_at_utc_ms >= ?1 AND measured_at_utc_ms < ?2
     ORDER BY measured_at_utc_ms, id";
+
+fn weight_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WeightMeasurement> {
+    Ok(WeightMeasurement {
+        id: row.get(0)?,
+        measured_at_utc_ms: row.get(1)?,
+        grams: row.get(2)?,
+        health_connect_id: row.get(3)?,
+        zone_offset_seconds: row.get(4)?,
+    })
+}
 
 #[derive(Debug)]
 pub enum DatabaseError {
@@ -77,10 +87,16 @@ impl Database {
             0 => {
                 initialize_schema(&transaction)?;
                 migrate_to_version_two(&transaction)?;
+                migrate_to_version_three(&transaction)?;
             }
             1 => {
                 verify_database(&transaction)?;
                 migrate_to_version_two(&transaction)?;
+                migrate_to_version_three(&transaction)?;
+            }
+            2 => {
+                verify_database(&transaction)?;
+                migrate_to_version_three(&transaction)?;
             }
             SCHEMA_VERSION => verify_database(&transaction)?,
             _ => return Err(DatabaseError::UnsupportedSchema),
@@ -132,17 +148,41 @@ impl Database {
             .prepare(SELECT_WEIGHTS)
             .map_err(|_| DatabaseError::OperationFailed)?;
         let rows = statement
-            .query_map(params![start_utc_ms, end_utc_ms], |row| {
-                Ok(WeightMeasurement {
-                    id: row.get(0)?,
-                    measured_at_utc_ms: row.get(1)?,
-                    grams: row.get(2)?,
-                    health_connect_id: row.get(3)?,
-                    zone_offset_seconds: row.get(4)?,
-                })
-            })
+            .query_map(params![start_utc_ms, end_utc_ms], weight_from_row)
             .map_err(|_| DatabaseError::OperationFailed)?;
         rows.collect::<rusqlite::Result<_>>()
+            .map_err(|_| DatabaseError::OperationFailed)
+    }
+
+    /// Reads the newest weight, including manual measurements.
+    ///
+    /// # Errors
+    /// Returns an error if the measurement cannot be read.
+    pub fn latest_weight(&self) -> Result<Option<WeightMeasurement>, DatabaseError> {
+        self.lock_for_import()?
+            .query_row(
+                "SELECT id, measured_at_utc_ms, grams, health_connect_id, zone_offset_seconds
+                 FROM weight_measurements ORDER BY measured_at_utc_ms DESC, id DESC LIMIT 1",
+                [],
+                weight_from_row,
+            )
+            .optional()
+            .map_err(|_| DatabaseError::OperationFailed)
+    }
+
+    /// Checks whether there are any stored health values.
+    ///
+    /// # Errors
+    /// Returns an error if the tables cannot be read.
+    pub fn has_health_data(&self) -> Result<bool, DatabaseError> {
+        self.lock_for_import()?
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM daily_health_values)
+                     OR EXISTS (SELECT 1 FROM weight_measurements)
+                     OR EXISTS (SELECT 1 FROM height_measurements)",
+                [],
+                |row| row.get(0),
+            )
             .map_err(|_| DatabaseError::OperationFailed)
     }
 }
@@ -205,7 +245,16 @@ fn migrate_to_version_two(connection: &Connection) -> Result<(), DatabaseError> 
             PRIMARY KEY (metric, day)
          ) STRICT;
          CREATE TABLE health_imports (kind INTEGER PRIMARY KEY, imported_at_utc_ms INTEGER NOT NULL) STRICT;",
-    ).map_err(|_| DatabaseError::OperationFailed)?;
+    ).map_err(|_| DatabaseError::OperationFailed)
+}
+
+fn migrate_to_version_three(connection: &Connection) -> Result<(), DatabaseError> {
+    connection
+        .execute_batch(
+            "ALTER TABLE health_imports ADD COLUMN full_history INTEGER NOT NULL DEFAULT 0
+             CHECK (full_history IN (0, 1));",
+        )
+        .map_err(|_| DatabaseError::OperationFailed)?;
     connection
         .pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|_| DatabaseError::OperationFailed)

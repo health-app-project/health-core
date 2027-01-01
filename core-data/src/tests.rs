@@ -191,9 +191,9 @@ fn reconciles_weights_without_duplicates_or_changes_outside_the_window()
         measurement("remove", 30, 73_000.0),
         measurement("outside", 140, 74_000.0),
     ];
-    database.replace_measurements(ImportKind::Weight, 0, 200, &initial, 100)?;
+    database.replace_measurements(ImportKind::Weight, 0, 200, &initial, 100, false)?;
     let before = database.read_weights(0, 200)?;
-    database.replace_measurements(ImportKind::Weight, 0, 200, &initial, 100)?;
+    database.replace_measurements(ImportKind::Weight, 0, 200, &initial, 100, false)?;
     let after = database.read_weights(0, 200)?;
     assert_eq!(
         before.iter().map(|row| row.id).collect::<Vec<_>>(),
@@ -203,8 +203,8 @@ fn reconciles_weights_without_duplicates_or_changes_outside_the_window()
         measurement("keep", 25, 72_100.0),
         measurement("outside", 80, 72_200.0),
     ];
-    database.replace_measurements(ImportKind::Weight, 0, 100, &new, 101)?;
-    database.replace_measurements(ImportKind::Weight, 0, 100, &[], 102)?;
+    database.replace_measurements(ImportKind::Weight, 0, 100, &new, 101, false)?;
+    database.replace_measurements(ImportKind::Weight, 0, 100, &[], 102, false)?;
     let values = database.read_weights(0, 200)?;
     assert_eq!(values.len(), 3);
     assert!(
@@ -234,9 +234,9 @@ fn replaces_heights_and_preserves_a_type_after_an_empty_read()
         measurement("first", 10, 1.80),
         measurement("second", 20, 1.81),
     ];
-    database.replace_measurements(ImportKind::Height, 0, 100, &values, 100)?;
-    database.replace_measurements(ImportKind::Height, 0, 100, &values[..1], 101)?;
-    database.replace_measurements(ImportKind::Height, 0, 100, &[], 102)?;
+    database.replace_measurements(ImportKind::Height, 0, 100, &values, 100, false)?;
+    database.replace_measurements(ImportKind::Height, 0, 100, &values[..1], 101, false)?;
+    database.replace_measurements(ImportKind::Height, 0, 100, &[], 102, false)?;
     let rows = database.read_heights(0, 100)?;
     assert_eq!(rows.len(), 1);
     assert!(rows[0].health_connect_id == "first" && (rows[0].value - 1.80).abs() < f64::EPSILON);
@@ -245,8 +245,7 @@ fn replaces_heights_and_preserves_a_type_after_an_empty_read()
 }
 
 #[test]
-fn rolls_back_failed_daily_batches_and_replaces_absent_values()
--> Result<(), Box<dyn std::error::Error>> {
+fn rolls_back_failed_daily_batches() -> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let database = Database::open(&directory.database_path(), &KEY)?;
     let value = || DailyValue {
@@ -254,16 +253,105 @@ fn rolls_back_failed_daily_batches_and_replaces_absent_values()
         metric: DailyMetric::NonCyclingDistance,
         value: 500.0,
     };
-    database.replace_daily(ImportKind::Distance, 1, 3, &[value()], 100)?;
-    database.replace_daily(ImportKind::Distance, 1, 3, &[value()], 100)?;
-    let invalid = database.replace_daily(ImportKind::Distance, 1, 3, &[value(), value()], 200);
+    database.replace_daily(ImportKind::Distance, 1, 3, &[value()], 100, false)?;
+    database.replace_daily(ImportKind::Distance, 1, 3, &[value()], 100, false)?;
+    let invalid =
+        database.replace_daily(ImportKind::Distance, 1, 3, &[value(), value()], 200, true);
     assert!(matches!(invalid, Err(DatabaseError::OperationFailed)));
     assert_eq!(database.last_import(None)?, Some(100));
     let rows = database.read_daily(1, 3)?;
     assert_eq!(rows.len(), 1);
     assert!((rows[0].value - 500.0).abs() < f64::EPSILON);
-    database.replace_daily(ImportKind::Distance, 2, 3, &[], 300)?;
-    assert!(database.read_daily(1, 3)?.is_empty());
+    assert!(!database.has_imported_history(ImportKind::Distance)?);
+    Ok(())
+}
+
+#[test]
+fn preserves_empty_daily_types_and_replaces_each_distance_independently()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::new()?;
+    let database = Database::open(&directory.database_path(), &KEY)?;
+    let walk = DailyValue {
+        day: 1,
+        metric: DailyMetric::NonCyclingDistance,
+        value: 500.0,
+    };
+    let cycling = DailyValue {
+        day: 1,
+        metric: DailyMetric::CyclingDistance,
+        value: 1000.0,
+    };
+    let steps = DailyValue {
+        day: 1,
+        metric: DailyMetric::Steps,
+        value: 100.0,
+    };
+    database.replace_daily(ImportKind::Steps, 0, 3, &[steps], 100, false)?;
+    database.replace_daily(ImportKind::Distance, 0, 3, &[walk, cycling], 100, false)?;
+    database.replace_daily(ImportKind::Steps, 0, 3, &[], 200, false)?;
+    database.replace_daily(ImportKind::Distance, 0, 3, &[], 200, false)?;
+
+    assert_eq!(database.read_daily(1, 2)?.len(), 3);
+    for metric in [
+        DailyMetric::NonCyclingDistance,
+        DailyMetric::CyclingDistance,
+    ] {
+        let updated = DailyValue {
+            day: 2,
+            metric,
+            value: 1500.0,
+        };
+        database.replace_daily(ImportKind::Distance, 0, 3, &[updated], 300, false)?;
+        let rows = database.read_daily(0, 3)?;
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|row| row.metric == metric && row.day == 2));
+    }
+    assert_eq!(database.read_daily(1, 2)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn tracks_completed_history_by_type_after_migrating_version_two()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::new()?;
+    let path = directory.database_path();
+    let connection = rusqlite::Connection::open(&path)?;
+    super::key_connection(&connection, &KEY)?;
+    super::initialize_schema(&connection)?;
+    super::migrate_to_version_two(&connection)?;
+    connection.pragma_update(None, "user_version", 2)?;
+    connection.execute("INSERT INTO health_imports VALUES (1, 100)", [])?;
+    connection.execute("INSERT INTO daily_health_values VALUES (1, 1, 20)", [])?;
+    drop(connection);
+
+    let database = Database::open(&path, &KEY)?;
+    assert_eq!(database.last_import(Some(ImportKind::Steps))?, Some(100));
+    assert_eq!(database.read_daily(0, 2)?.len(), 1);
+    assert!(!database.has_imported_history(ImportKind::Steps)?);
+    database.replace_daily(ImportKind::Steps, 0, 2, &[], 200, true)?;
+    database.replace_daily(ImportKind::Steps, 0, 2, &[], 300, false)?;
+    database.replace_measurements(ImportKind::Weight, 0, 200, &[], 200, true)?;
+    drop(database);
+
+    let database = Database::open(&path, &KEY)?;
+    assert!(database.has_imported_history(ImportKind::Steps)?);
+    assert!(database.has_imported_history(ImportKind::Weight)?);
+    assert!(!database.has_imported_history(ImportKind::Distance)?);
+    assert_eq!(database.last_import(Some(ImportKind::Steps))?, Some(300));
+    Ok(())
+}
+
+#[test]
+fn finds_the_newest_weight_and_identifies_stored_values() -> Result<(), Box<dyn std::error::Error>>
+{
+    let directory = TestDirectory::new()?;
+    let database = Database::open(&directory.database_path(), &KEY)?;
+    assert!(database.latest_weight()?.is_none());
+    assert!(!database.has_health_data()?);
+    let latest = database.add_weight(20, 72_000)?;
+    database.add_weight(10, 70_000)?;
+    assert!(database.has_health_data()?);
+    assert_eq!(database.latest_weight()?.map(|row| row.id), Some(latest));
     Ok(())
 }
 

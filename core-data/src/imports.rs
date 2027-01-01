@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::MutexGuard;
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{Database, DatabaseError};
 
@@ -73,6 +73,7 @@ pub struct ImportedMeasurement {
 
 impl Database {
     /// Replaces daily values of one type in an inclusive-start, exclusive-end epoch-day range.
+    /// Empty responses preserve stored values. The two distance metrics are handled separately.
     ///
     /// # Errors
     /// Returns an error if the batch does not belong to the range and type or cannot be committed.
@@ -83,15 +84,27 @@ impl Database {
         end_day: i64,
         values: &[DailyValue],
         imported_at: i64,
+        full_history: bool,
     ) -> Result<(), DatabaseError> {
         let (first, last) = kind.daily_metrics()?;
         let metrics = (first as i64)..=(last as i64);
         let days = start_day..end_day;
-        self.import(kind, imported_at, |transaction| {
-            transaction.execute(
+        self.import(kind, imported_at, full_history, |transaction| {
+            if values.is_empty() {
+                return Ok(());
+            }
+            let mut delete = transaction.prepare(
                 "DELETE FROM daily_health_values WHERE day >= ?1 AND day < ?2 AND metric BETWEEN ?3 AND ?4",
-                params![start_day, end_day, metrics.start(), metrics.end()],
             )?;
+            if kind == ImportKind::Distance {
+                for metric in [first, last] {
+                    if values.iter().any(|value| value.metric == metric) {
+                        delete.execute(params![start_day, end_day, metric as i64, metric as i64])?;
+                    }
+                }
+            } else {
+                delete.execute(params![start_day, end_day, metrics.start(), metrics.end()])?;
+            }
             let mut insert = transaction.prepare("INSERT INTO daily_health_values (day, metric, value) VALUES (?1, ?2, ?3)")?;
             for value in values {
                 if !days.contains(&value.day) || !metrics.contains(&(value.metric as i64)) || !value.value.is_finite() {
@@ -114,9 +127,10 @@ impl Database {
         end_ms: i64,
         values: &[ImportedMeasurement],
         imported_at: i64,
+        full_history: bool,
     ) -> Result<(), DatabaseError> {
         let statements = MeasurementStatements::for_kind(kind)?;
-        self.import(kind, imported_at, |transaction| {
+        self.import(kind, imported_at, full_history, |transaction| {
             if values.is_empty() {
                 return Ok(());
             }
@@ -223,10 +237,27 @@ impl Database {
             .map_err(operation_failed)
     }
 
+    /// Checks whether a successful import has covered the full history for this type.
+    ///
+    /// # Errors
+    /// Returns an error if the import state cannot be read.
+    pub fn has_imported_history(&self, kind: ImportKind) -> Result<bool, DatabaseError> {
+        self.lock_for_import()?
+            .query_row(
+                "SELECT full_history FROM health_imports WHERE kind = ?1",
+                [kind as i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(|value| value.unwrap_or(false))
+            .map_err(operation_failed)
+    }
+
     fn import(
         &self,
         kind: ImportKind,
         imported_at: i64,
+        full_history: bool,
         write_values: impl FnOnce(&Connection) -> rusqlite::Result<()>,
     ) -> Result<(), DatabaseError> {
         let mut connection = self.lock_for_import()?;
@@ -236,15 +267,17 @@ impl Database {
         write_values(&transaction).map_err(operation_failed)?;
         transaction
             .execute(
-                "INSERT INTO health_imports VALUES (?1, ?2) ON CONFLICT(kind) DO UPDATE SET
-             imported_at_utc_ms = MAX(imported_at_utc_ms, excluded.imported_at_utc_ms)",
-                params![kind as i64, imported_at],
+                "INSERT INTO health_imports (kind, imported_at_utc_ms, full_history) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(kind) DO UPDATE SET
+                 imported_at_utc_ms = MAX(imported_at_utc_ms, excluded.imported_at_utc_ms),
+                 full_history = MAX(full_history, excluded.full_history)",
+                params![kind as i64, imported_at, full_history],
             )
             .map_err(operation_failed)?;
         transaction.commit().map_err(operation_failed)
     }
 
-    fn lock_for_import(&self) -> Result<MutexGuard<'_, Connection>, DatabaseError> {
+    pub(super) fn lock_for_import(&self) -> Result<MutexGuard<'_, Connection>, DatabaseError> {
         self.connection
             .lock()
             .map_err(|_| DatabaseError::OperationFailed)

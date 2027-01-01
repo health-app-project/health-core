@@ -121,6 +121,14 @@ impl HealthDatabase {
         Ok(self.0.read_weights(start_utc_ms, end_utc_ms)?)
     }
 
+    pub fn latest_weight(&self) -> Result<Option<WeightMeasurement>, HealthDatabaseError> {
+        Ok(self.0.latest_weight()?)
+    }
+
+    pub fn has_health_data(&self) -> Result<bool, HealthDatabaseError> {
+        Ok(self.0.has_health_data()?)
+    }
+
     #[allow(
         clippy::needless_pass_by_value,
         reason = "UniFFI lifts foreign lists into owned vectors"
@@ -132,10 +140,11 @@ impl HealthDatabase {
         end_day: i64,
         values: Vec<DailyValue>,
         imported_at: i64,
+        full_history: bool,
     ) -> Result<(), HealthDatabaseError> {
         Ok(self
             .0
-            .replace_daily(kind, start_day, end_day, &values, imported_at)?)
+            .replace_daily(kind, start_day, end_day, &values, imported_at, full_history)?)
     }
 
     #[allow(
@@ -149,10 +158,16 @@ impl HealthDatabase {
         end_ms: i64,
         values: Vec<ImportedMeasurement>,
         imported_at: i64,
+        full_history: bool,
     ) -> Result<(), HealthDatabaseError> {
-        Ok(self
-            .0
-            .replace_measurements(kind, start_ms, end_ms, &values, imported_at)?)
+        Ok(self.0.replace_measurements(
+            kind,
+            start_ms,
+            end_ms,
+            &values,
+            imported_at,
+            full_history,
+        )?)
     }
 
     pub fn read_daily(
@@ -176,5 +191,9 @@ impl HealthDatabase {
         kind: Option<ImportKind>,
     ) -> Result<Option<i64>, HealthDatabaseError> {
         Ok(self.0.last_import(kind)?)
+    }
+
+    pub fn has_imported_history(&self, kind: ImportKind) -> Result<bool, HealthDatabaseError> {
+        Ok(self.0.has_imported_history(kind)?)
     }
 }
